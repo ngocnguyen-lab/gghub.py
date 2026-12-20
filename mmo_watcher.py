@@ -25,7 +25,7 @@ except ImportError as e:
 import httpx
 from flask import Flask
 from PIL import Image, ImageDraw
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto, Update
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ParseMode
 from telegram.ext import (
     Application,
@@ -63,7 +63,7 @@ HEADERS = {
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
         "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
     ),
-    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
     "Accept-Language": "vi-VN,vi;q=0.9,en-US;q=0.8",
 }
 
@@ -265,70 +265,90 @@ async def fetch_tiktok_profile(username: str) -> dict:
     username = username.lstrip("@").strip()
     profile_url = f"https://www.tiktok.com/@{username}"
     oembed_url = f"https://www.tiktok.com/oembed?url={quote(profile_url, safe='')}"
+    avatar, bio, status = None, "", "UNKNOWN"
     try:
         async with httpx.AsyncClient(timeout=14, follow_redirects=True, headers=HEADERS) as client:
             try:
                 ro = await client.get(_relay_wrap(oembed_url))
                 if ro.status_code == 200:
                     data = ro.json()
-                    if data.get("author_name") or data.get("title"):
-                        return {"status": "LIVE", "avatar": data.get("thumbnail_url"), "cover": None, "bio": data.get("title") or ""}
+                    avatar = data.get("thumbnail_url")
+                    bio = data.get("title") or ""
+                    if data.get("author_name") or bio or avatar:
+                        status = "LIVE"
                 elif ro.status_code == 404:
                     return {"status": "DIE", "avatar": None, "cover": None, "bio": ""}
             except Exception:
                 pass
-            r = await client.get(_relay_wrap(profile_url))
-            if r.status_code == 404:
-                return {"status": "DIE", "avatar": None, "cover": None, "bio": ""}
-            if r.status_code in (403, 429) or _is_challenge_or_login(r.text, str(r.url)):
-                return {"status": "UNKNOWN", "avatar": None, "cover": None, "bio": ""}
-            if any(k in r.text for k in ['"statusCode":10202', '"statusCode":10221', "Couldn't find this account"]):
-                return {"status": "DIE", "avatar": None, "cover": None, "bio": ""}
-            m_script = re.search(r'<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__" type="application/json">(.*?)</script>', r.text, re.S)
-            if m_script:
-                data = json.loads(m_script.group(1))
-                ud = data.get("__DEFAULT_SCOPE__", {}).get("webapp.user-detail", {})
-                user = ud.get("userInfo", {}).get("user", {})
-                if ud.get("statusCode") in (10202, 10221):
+
+            if not avatar or status == "UNKNOWN":
+                r = await client.get(_relay_wrap(profile_url))
+                if r.status_code == 404:
                     return {"status": "DIE", "avatar": None, "cover": None, "bio": ""}
-                if user:
-                    return {"status": "LIVE", "avatar": user.get("avatarLarger") or user.get("avatarMedium"), "cover": None, "bio": user.get("signature") or ""}
-            return {"status": "UNKNOWN", "avatar": None, "cover": None, "bio": ""}
+                html = r.text
+                if any(k in html for k in ['"statusCode":10202', '"statusCode":10221', "Couldn't find this account"]):
+                    return {"status": "DIE", "avatar": None, "cover": None, "bio": ""}
+
+                for pat in (
+                    r'"avatarLarger":"([^"]+)"',
+                    r'"avatarMedium":"([^"]+)"',
+                    r'"avatarThumb":"([^"]+)"',
+                ):
+                    m = re.search(pat, html)
+                    if m:
+                        avatar = m.group(1).replace("\\u002F", "/").replace("\\/", "/")
+                        status = "LIVE"
+                        break
+
+                if not avatar:
+                    m_script = re.search(
+                        r'<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__" type="application/json">(.*?)</script>',
+                        html,
+                        re.S,
+                    )
+                    if m_script:
+                        data = json.loads(m_script.group(1))
+                        ud = data.get("__DEFAULT_SCOPE__", {}).get("webapp.user-detail", {})
+                        user = ud.get("userInfo", {}).get("user", {})
+                        if ud.get("statusCode") in (10202, 10221):
+                            return {"status": "DIE", "avatar": None, "cover": None, "bio": ""}
+                        if user:
+                            avatar = user.get("avatarLarger") or user.get("avatarMedium") or user.get("avatarThumb")
+                            bio = user.get("signature") or bio
+                            status = "LIVE"
+
+                if status == "UNKNOWN" and not _is_challenge_or_login(html, str(r.url)) and r.status_code == 200:
+                    if f"@{username.lower()}" in html.lower():
+                        status = "LIVE"
     except Exception:
-        return {"status": "UNKNOWN", "avatar": None, "cover": None, "bio": ""}
-
-
-def _extract_fb_cover(html: str) -> str | None:
-    for pat in (
-        r'"cover_photo":\s*\{.*?"uri"\s*:\s*"([^"]+)"',
-        r'"coverPhotoData"\s*:\s*\{.*?"uri"\s*:\s*"([^"]+)"',
-        r'data-testid="cover-photo"[^>]*>.*?<img[^>]+src="([^"]+)"',
-    ):
-        m = re.search(pat, html, re.S)
-        if m:
-            url = m.group(1).replace("\\/", "/").replace("&amp;", "&")
-            if url.startswith("http"):
-                return url
-    return None
+        pass
+    return {"status": status, "avatar": avatar, "cover": None, "bio": bio}
 
 
 async def fetch_facebook_profile(uid: str) -> dict:
     uid = uid.strip()
-    avatar, cover, bio = None, None, ""
+    avatar, bio = None, ""
     die_signals = 0
     live_signals = 0
     try:
         async with httpx.AsyncClient(timeout=14, follow_redirects=True, headers=HEADERS) as client:
-            try:
-                rp = await client.get(_relay_wrap(f"https://graph.facebook.com/{uid}/picture?type=large&redirect=false"))
-                if rp.status_code == 200:
-                    payload = rp.json().get("data", {})
-                    avatar = payload.get("url")
-                    if avatar and not payload.get("is_silhouette"):
-                        live_signals += 1
-            except Exception:
-                pass
-            for base in (f"https://www.facebook.com/{uid}", f"https://mbasic.facebook.com/{uid}"):
+            for pic_url in (
+                f"https://graph.facebook.com/{uid}/picture?type=large&redirect=false",
+                f"https://graph.facebook.com/{uid}/picture?width=720&height=720&redirect=false",
+            ):
+                try:
+                    rp = await client.get(_relay_wrap(pic_url))
+                    if rp.status_code == 200:
+                        payload = rp.json().get("data", {})
+                        url = payload.get("url")
+                        if url and not payload.get("is_silhouette"):
+                            avatar = url
+                            live_signals += 1
+                            break
+                except Exception:
+                    pass
+
+            for base in (f"https://mbasic.facebook.com/{uid}", f"https://www.facebook.com/{uid}"):
                 r = await client.get(_relay_wrap(base))
                 if r.status_code == 404:
                     die_signals += 1
@@ -343,19 +363,20 @@ async def fetch_facebook_profile(uid: str) -> dict:
                     if m_desc and m_desc.group(1).strip():
                         bio = m_desc.group(1).strip()
                         live_signals += 1
-                if not cover:
-                    cover = _extract_fb_cover(r.text)
-                    if cover:
-                        live_signals += 1
+                if not avatar:
+                    m_av = re.search(r'https://scontent[^"\'\\s]+', r.text)
+                    if m_av:
+                        avatar = m_av.group(0).replace("&amp;", "&")
                 if "content_owner_id_new" in r.text or "profile_id" in r.text:
                     live_signals += 1
-                if live_signals > 0 and (cover or "mbasic" in base):
+                if live_signals > 0:
                     break
+
         if live_signals > 0:
-            return {"status": "LIVE", "avatar": avatar, "cover": cover, "bio": bio}
+            return {"status": "LIVE", "avatar": avatar, "cover": None, "bio": bio}
         if die_signals >= 2:
             return {"status": "DIE", "avatar": None, "cover": None, "bio": ""}
-        return {"status": "UNKNOWN", "avatar": avatar, "cover": cover, "bio": bio}
+        return {"status": "UNKNOWN", "avatar": avatar, "cover": None, "bio": bio}
     except Exception:
         return {"status": "UNKNOWN", "avatar": None, "cover": None, "bio": ""}
 
@@ -376,7 +397,6 @@ def resolve_status_safe(old_status: str, old_streak: int, new_status: str, is_ne
 
 
 def db_add_watch_if_new(chat_id: int, platform: str, uid: str, note: str, dur_raw: str | None, info: dict) -> tuple[bool, tuple]:
-    """Trả về (is_new, row). Nếu UID đã tồn tại trong chat_id + platform thì không tạo mới."""
     conn = sqlite3.connect(DB_PATH)
     cur = conn.cursor()
     existing = cur.execute(
@@ -395,7 +415,7 @@ def db_add_watch_if_new(chat_id: int, platform: str, uid: str, note: str, dur_ra
         INSERT INTO watches (chat_id, platform, uid, note, status, avatar_url, cover_url, bio, expires_at, created_at, last_checked, fail_streak)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
-        (chat_id, platform, uid, note, final_st, info["avatar"], info["cover"], info["bio"], exp_iso, created, created, streak),
+        (chat_id, platform, uid, note, final_st, info["avatar"], None, info["bio"], exp_iso, created, created, streak),
     )
     wid = cur.lastrowid
     conn.commit()
@@ -449,7 +469,7 @@ def main_menu_kb() -> InlineKeyboardMarkup:
 
 
 def format_card_md2(row: tuple, spoiler_uid: bool = False) -> str:
-    wid, _, platform, uid, note, status, _, _, cover, bio, exp_iso, created, checked, _ = row
+    wid, _, platform, uid, note, status, _, _, _, bio, exp_iso, created, checked, _ = row
     badge = "🟢 LIVE" if status == "LIVE" else ("🔴 DIE" if status == "DIE" else "⚪ CHƯA RÕ")
     exp_txt = "Vĩnh viễn" if not exp_iso else datetime.fromisoformat(exp_iso).strftime("%d/%m/%Y %H:%M")
     link = f"https://www.tiktok.com/@{uid}" if platform == "TIKTOK" else f"https://www.facebook.com/{uid}"
@@ -459,18 +479,30 @@ def format_card_md2(row: tuple, spoiler_uid: bool = False) -> str:
         f"📌 Trạng thái: {esc_md2(badge)}\n"
         f"📝 Ghi chú: {esc_md2(note or '-')}\n"
         f"🧬 Tiểu sử: {esc_md2(bio or '-')}\n"
-        f"🖼 Ảnh bìa: {esc_md2(cover or 'Không công khai')}\n"
-        f"⏳ Hạn: {esc_md2(exp_txt)} \\| 📅 {esc_md2(created)}\n"
+        f"⏳ Hạn: {esc_md2(exp_txt)}\n" 
+        f"📅 {esc_md2(created)}\n"
         f"⏱ Check: {esc_md2(checked or '-')}"
     )
 
 
-async def send_photo_safe(bot, chat_id: int, photo: str | None, caption_md2: str, spoiler: bool = False, reply_markup=None):
-    if photo:
+async def send_avatar_safe(bot, chat_id: int, avatar: str | bytes | None, caption_md2: str, spoiler: bool = False, reply_markup=None):
+    payload = avatar
+    if isinstance(avatar, str) and avatar.startswith("http"):
+        dl_headers = dict(HEADERS)
+        dl_headers["Referer"] = "https://www.tiktok.com/" if "tiktok" in avatar else "https://www.facebook.com/"
+        try:
+            async with httpx.AsyncClient(timeout=12, follow_redirects=True, headers=dl_headers) as client:
+                r = await client.get(_relay_wrap(avatar))
+                if r.status_code == 200 and len(r.content) > 200:
+                    payload = r.content
+        except Exception:
+            payload = avatar
+
+    if payload:
         try:
             await bot.send_photo(
                 chat_id=chat_id,
-                photo=photo,
+                photo=payload,
                 caption=caption_md2,
                 parse_mode=ParseMode.MARKDOWN_V2,
                 has_spoiler=spoiler,
@@ -479,6 +511,7 @@ async def send_photo_safe(bot, chat_id: int, photo: str | None, caption_md2: str
             return
         except Exception:
             pass
+
     await bot.send_message(
         chat_id=chat_id,
         text=caption_md2,
@@ -535,8 +568,9 @@ async def tele_syntax_error_autodel(update: Update, context: ContextTypes.DEFAUL
 async def bot_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await tele_sand_dissolve_delete(update, context, delay=0.5)
     caption = (
-        "🟣 *MNgoc Check UID* \n"
-        "• `📌ZALO:0️⃣3️⃣4️⃣6️⃣9️⃣9️⃣1️⃣8️⃣6️⃣0️⃣`\n"
+         "🟣 *🌸MNgoc Check UID🇻🇳* 🟢🔴\n"
+        "`📌ZALO📲👇:\ n”
+        “•`0️⃣3️⃣4️⃣6️⃣9️⃣9️⃣1️⃣8️⃣6️⃣0️⃣`\n"
         "• `/addtik uid \\| ghi chú \\| 1h\\.\\.30d\\|vĩnh viễn`\n"
         "• `/addfb uid \\| ghi chú \\| 1h\\.\\.30d\\|vĩnh viễn`\n"
         "• `/list`\n"
@@ -547,7 +581,6 @@ async def bot_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "• `/del <ID>`\n" 
         "• `/history <ID>`"
     )
-    photo_arg = None
     if START_IMAGE_PATH and os.path.exists(START_IMAGE_PATH):
         with open(START_IMAGE_PATH, "rb") as f:
             await update.effective_chat.send_photo(
@@ -557,7 +590,7 @@ async def bot_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 reply_markup=main_menu_kb(),
             )
         return
-    await send_photo_safe(update.get_bot(), update.effective_chat.id, photo_arg, caption, spoiler=False, reply_markup=main_menu_kb())
+    await send_avatar_safe(update.get_bot(), update.effective_chat.id, None, caption, spoiler=False, reply_markup=main_menu_kb())
 
 
 async def bot_add_common(update: Update, context: ContextTypes.DEFAULT_TYPE, platform: str):
@@ -572,10 +605,10 @@ async def bot_add_common(update: Update, context: ContextTypes.DEFAULT_TYPE, pla
     if not is_new:
         wid, _, _, _, _, st, _, av, _, _, _, _, _, _ = row
         msg = f"⚠️ *UID đã tồn tại* trong danh sách: ID `\\#{wid}` \\| ||{esc_md2(uid)}|| \\| {esc_md2(st)}"
-        await send_photo_safe(update.get_bot(), update.effective_chat.id, av, msg, spoiler=(st == "DIE"))
+        await send_avatar_safe(update.get_bot(), update.effective_chat.id, av, msg, spoiler=(st == "DIE"))
         return
     is_die = row[5] == "DIE"
-    await send_photo_safe(
+    await send_avatar_safe(
         update.get_bot(),
         update.effective_chat.id,
         info["avatar"] or row[7],
@@ -675,21 +708,20 @@ async def run_check_all(chat_id: int, bot) -> str:
         return "Danh sách đang trống."
     lines = []
     for row in rows:
-        wid, _, platform, uid, note, old_st, paused, old_av, old_cov, _, _, _, _, streak = row
+        wid, _, platform, uid, note, old_st, paused, old_av, _, _, _, _, _, streak = row
         if paused:
             lines.append(f"⏸ `#{wid}` {platform} `{uid}`")
             continue
         info = await check_target(platform, uid)
         final_st, new_streak = resolve_status_safe(old_st, streak, info["status"], is_new_record=False)
         keep_av = old_av if final_st == "DIE" else (info["avatar"] or old_av)
-        keep_cov = old_cov if final_st == "DIE" else (info["cover"] or old_cov)
         conn = sqlite3.connect(DB_PATH)
         conn.execute(
             """
-            UPDATE watches SET status=?, avatar_url=?, cover_url=?,
+            UPDATE watches SET status=?, avatar_url=?, cover_url=NULL,
                 bio=CASE WHEN ? != '' THEN ? ELSE bio END, last_checked=?, fail_streak=? WHERE id=?
             """,
-            (final_st, keep_av, keep_cov, info["bio"], info["bio"], now_str(), new_streak, wid),
+            (final_st, keep_av, info["bio"], info["bio"], now_str(), new_streak, wid),
         )
         conn.commit()
         conn.close()
@@ -700,7 +732,7 @@ async def run_check_all(chat_id: int, bot) -> str:
                 f"🚨 *\\#{wid}* {esc_md2(platform)} ||{esc_md2(uid)}||: "
                 f"{esc_md2(old_st)} ➡️ *{esc_md2(final_st)}*"
             )
-            await send_photo_safe(bot, chat_id, keep_av, alert, spoiler=(final_st == "DIE"))
+            await send_avatar_safe(bot, chat_id, keep_av, alert, spoiler=(final_st == "DIE"))
         icon = "🟢 LIVE" if final_st == "LIVE" else ("🔴 DIE" if final_st == "DIE" else "⚪ ?")
         lines.append(f"{icon} | `#{wid}` | {platform} `{uid}` | {note or '-'}")
         await asyncio.sleep(1.0)
@@ -839,7 +871,7 @@ def run_cmd_loop():
             loop = asyncio.new_event_loop()
             out = []
             for row in rows:
-                wid, _, plat, uid, note, old_st, paused, old_av, old_cov, _, _, _, _, streak = row
+                wid, _, plat, uid, note, old_st, paused, old_av, _, _, _, _, _, streak = row
                 if paused:
                     out.append(f"  PAUSE #{wid} {uid}")
                     continue
