@@ -9,6 +9,7 @@ import sys
 import threading
 import time
 from datetime import datetime, timedelta
+from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
@@ -42,6 +43,7 @@ SAND_GIF_PATH = os.path.join(_HERE, "sand_dissolve.gif")
 TZ = ZoneInfo("Asia/Ho_Chi_Minh")
 CHECK_INTERVAL_SECONDS = int(os.environ.get("CHECK_INTERVAL_SECONDS", "300"))
 ENABLE_TELE_SAND_GIF = os.environ.get("ENABLE_TELE_SAND_GIF", "1") == "1"
+RELAY_URL = os.environ.get("RELAY_URL", "").strip()
 
 DURATION_MAP = {
     "1h": timedelta(hours=1),
@@ -59,9 +61,13 @@ DURATION_MAP = {
 HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-        "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+        "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
     ),
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
     "Accept-Language": "vi-VN,vi;q=0.9,en-US;q=0.8",
+    "Sec-Fetch-Dest": "document",
+    "Sec-Fetch-Mode": "navigate",
+    "Sec-Fetch-Site": "none",
 }
 
 # --- ANSI TÍM ĐẬM ---
@@ -301,39 +307,100 @@ def validate_add_payload(raw: str) -> tuple[bool, str, str, str, str | None]:
     return True, "", uid, note, dur_raw
 
 
+def _relay_wrap(target_url: str) -> str:
+    if not RELAY_URL:
+        return target_url
+    sep = "&" if "?" in RELAY_URL else "?"
+    return f"{RELAY_URL}{sep}url={quote(target_url, safe='')}"
+
+
+async def _fetch_text(client: httpx.AsyncClient, url: str) -> tuple[int, str, str]:
+    r = await client.get(_relay_wrap(url))
+    return r.status_code, str(r.url), r.text
+
+
+def _is_challenge_or_login(html: str, final_url: str) -> bool:
+    low = html.lower()
+    url_low = final_url.lower()
+    markers = (
+        "captcha",
+        "verify your identity",
+        "sec_waf_captcha",
+        "login_form",
+        "checkpoint",
+        "two_step_verification",
+        "m_login_upsell",
+        "đăng nhập vào facebook",
+        "log in to facebook",
+    )
+    if any(m in low for m in markers):
+        return True
+    if "/login" in url_low or "checkpoint" in url_low:
+        return True
+    return False
+
+
 async def fetch_tiktok_profile(username: str) -> dict:
     username = username.lstrip("@").strip()
-    url = f"https://www.tiktok.com/@{username}"
+    profile_url = f"https://www.tiktok.com/@{username}"
+    oembed_url = f"https://www.tiktok.com/oembed?url={quote(profile_url, safe='')}"
+
     try:
-        async with httpx.AsyncClient(timeout=12, follow_redirects=True, headers=HEADERS) as client:
-            r = await client.get(url)
-        if r.status_code == 404:
-            return {"status": "DIE", "avatar": None, "cover": None, "bio": ""}
-        html = r.text
-        if any(k in html for k in ['"statusCode":10202', '"statusCode":10221', "Couldn't find this account"]):
-            return {"status": "DIE", "avatar": None, "cover": None, "bio": ""}
-        m_script = re.search(
-            r'<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__" type="application/json">(.*?)</script>',
-            html,
-            re.S,
-        )
-        if m_script:
-            data = json.loads(m_script.group(1))
-            user_detail = data.get("__DEFAULT_SCOPE__", {}).get("webapp.user-detail", {})
-            user = user_detail.get("userInfo", {}).get("user", {})
-            if user_detail.get("statusCode") in (10202, 10221) or not user:
+        async with httpx.AsyncClient(timeout=14, follow_redirects=True, headers=HEADERS) as client:
+            # Tầng 1: oEmbed (ít bị chặn datacenter hơn trang profile)
+            try:
+                ro = await client.get(_relay_wrap(oembed_url))
+                if ro.status_code == 200:
+                    data = ro.json()
+                    if data.get("author_name") or data.get("title"):
+                        return {
+                            "status": "LIVE",
+                            "avatar": data.get("thumbnail_url"),
+                            "cover": None,
+                            "bio": data.get("title") or "",
+                        }
+                elif ro.status_code == 404:
+                    return {"status": "DIE", "avatar": None, "cover": None, "bio": ""}
+            except Exception:
+                pass
+
+            # Tầng 2: HTML profile
+            code, final_url, html = await _fetch_text(client, profile_url)
+            if code == 404:
                 return {"status": "DIE", "avatar": None, "cover": None, "bio": ""}
-            return {
-                "status": "LIVE",
-                "avatar": user.get("avatarLarger") or user.get("avatarMedium"),
-                "cover": None,
-                "bio": user.get("signature") or "",
-            }
-        m_av = re.search(r'"avatarLarger":"([^"]+)"', html) or re.search(r'"avatarMedium":"([^"]+)"', html)
-        avatar = m_av.group(1).replace("\\u002F", "/") if m_av else None
-        m_bio = re.search(r'"signature":"([^"]*)"', html)
-        bio = m_bio.group(1).encode("utf-8").decode("unicode_escape", errors="ignore") if m_bio else ""
-        return {"status": "LIVE" if avatar else "DIE", "avatar": avatar, "cover": None, "bio": bio}
+            if code in (403, 429) or _is_challenge_or_login(html, final_url):
+                return {"status": "UNKNOWN", "avatar": None, "cover": None, "bio": ""}
+
+            if any(k in html for k in ['"statusCode":10202', '"statusCode":10221', "Couldn't find this account"]):
+                return {"status": "DIE", "avatar": None, "cover": None, "bio": ""}
+
+            m_script = re.search(
+                r'<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__" type="application/json">(.*?)</script>',
+                html,
+                re.S,
+            )
+            if m_script:
+                data = json.loads(m_script.group(1))
+                user_detail = data.get("__DEFAULT_SCOPE__", {}).get("webapp.user-detail", {})
+                user = user_detail.get("userInfo", {}).get("user", {})
+                if user_detail.get("statusCode") in (10202, 10221):
+                    return {"status": "DIE", "avatar": None, "cover": None, "bio": ""}
+                if user:
+                    return {
+                        "status": "LIVE",
+                        "avatar": user.get("avatarLarger") or user.get("avatarMedium"),
+                        "cover": None,
+                        "bio": user.get("signature") or "",
+                    }
+
+            m_av = re.search(r'"avatarLarger":"([^"]+)"', html) or re.search(r'"avatarMedium":"([^"]+)"', html)
+            if m_av:
+                avatar = m_av.group(1).replace("\\u002F", "/")
+                m_bio = re.search(r'"signature":"([^"]*)"', html)
+                bio = m_bio.group(1).encode("utf-8").decode("unicode_escape", errors="ignore") if m_bio else ""
+                return {"status": "LIVE", "avatar": avatar, "cover": None, "bio": bio}
+
+            return {"status": "UNKNOWN", "avatar": None, "cover": None, "bio": ""}
     except Exception:
         return {"status": "UNKNOWN", "avatar": None, "cover": None, "bio": ""}
 
@@ -342,28 +409,52 @@ async def fetch_facebook_profile(uid: str) -> dict:
     uid = uid.strip()
     avatar, cover, bio = None, None, ""
     pic_url = f"https://graph.facebook.com/{uid}/picture?type=large&redirect=false"
+    die_signals = 0
+    live_signals = 0
+
     try:
-        async with httpx.AsyncClient(timeout=12, follow_redirects=True, headers=HEADERS) as client:
-            rp = await client.get(pic_url)
-            is_silhouette = True
-            if rp.status_code == 200:
-                payload = rp.json().get("data", {})
-                avatar = payload.get("url")
-                is_silhouette = bool(payload.get("is_silhouette"))
-            r = await client.get(f"https://www.facebook.com/{uid}")
-            html = r.text
-            if "content_owner_id_new" not in html and (
-                "This content isn't available" in html or "Trang này không khả dụng" in html
-            ):
-                return {"status": "DIE", "avatar": None, "cover": None, "bio": ""}
-            m_desc = re.search(r'<meta name="description" content="([^"]*)"', html)
-            if m_desc:
-                bio = m_desc.group(1)
-            m_cov = re.search(r'"cover_photo":\{"photo":\{"image":\{"uri":"([^"]+)"', html)
-            if m_cov:
-                cover = m_cov.group(1).replace("\\/", "/")
-        status = "DIE" if (is_silhouette and not avatar) else "LIVE"
-        return {"status": status, "avatar": avatar, "cover": cover, "bio": bio}
+        async with httpx.AsyncClient(timeout=14, follow_redirects=True, headers=HEADERS) as client:
+            # Tầng 1: Graph picture
+            try:
+                rp = await client.get(_relay_wrap(pic_url))
+                if rp.status_code == 200:
+                    payload = rp.json().get("data", {})
+                    avatar = payload.get("url")
+                    if avatar and not payload.get("is_silhouette"):
+                        live_signals += 1
+            except Exception:
+                pass
+
+            # Tầng 2: mbasic / www
+            for base in (f"https://mbasic.facebook.com/{uid}", f"https://www.facebook.com/{uid}"):
+                code, final_url, html = await _fetch_text(client, base)
+                if code == 404:
+                    die_signals += 1
+                    continue
+                if code in (403, 429) or _is_challenge_or_login(html, final_url):
+                    continue
+                if "This content isn't available" in html or "Trang này không khả dụng" in html:
+                    die_signals += 1
+                    continue
+
+                m_desc = re.search(r'<meta name="description" content="([^"]*)"', html)
+                if m_desc and m_desc.group(1).strip():
+                    bio = m_desc.group(1).strip()
+                    live_signals += 1
+                m_cov = re.search(r'"cover_photo":\{"photo":\{"image":\{"uri":"([^"]+)"', html)
+                if m_cov:
+                    cover = m_cov.group(1).replace("\\/", "/")
+                    live_signals += 1
+                if "content_owner_id_new" in html or f'entity_id":"{uid}"' in html or "profile_id" in html:
+                    live_signals += 1
+                if live_signals > 0:
+                    break
+
+        if live_signals > 0:
+            return {"status": "LIVE", "avatar": avatar, "cover": cover, "bio": bio}
+        if die_signals >= 2:
+            return {"status": "DIE", "avatar": None, "cover": None, "bio": ""}
+        return {"status": "UNKNOWN", "avatar": avatar, "cover": cover, "bio": bio}
     except Exception:
         return {"status": "UNKNOWN", "avatar": None, "cover": None, "bio": ""}
 
@@ -372,44 +463,60 @@ async def check_target(platform: str, uid: str) -> dict:
     return await fetch_tiktok_profile(uid) if platform == "TIKTOK" else await fetch_facebook_profile(uid)
 
 
+def resolve_status_safe(old_status: str, old_streak: int, new_status: str, is_new_record: bool = False) -> tuple[str, int]:
+    if new_status == "LIVE":
+        return "LIVE", 0
+    if new_status == "UNKNOWN":
+        return ("UNKNOWN" if is_new_record else old_status), old_streak
+    # new_status == "DIE"
+    streak = old_streak + 1
+    if is_new_record:
+        return "DIE", streak
+    if streak >= 2:
+        return "DIE", streak
+    return old_status, streak
+
+
 def db_add_watch(chat_id: int, platform: str, uid: str, note: str, dur_raw: str | None, info: dict) -> tuple:
     dur_label, exp_iso = parse_duration(dur_raw)
     created = now_str()
     conn = sqlite3.connect(DB_PATH)
     cur = conn.cursor()
     existing = cur.execute(
-        "SELECT id FROM watches WHERE chat_id=? AND platform=? AND uid=?",
+        "SELECT id, status, fail_streak FROM watches WHERE chat_id=? AND platform=? AND uid=?",
         (chat_id, platform, uid),
     ).fetchone()
     if existing:
-        wid = existing[0]
+        wid, old_st, old_streak = existing
+        final_st, streak = resolve_status_safe(old_st, old_streak, info["status"], is_new_record=False)
         cur.execute(
             """
             UPDATE watches
             SET note=?, status=?, avatar_url=COALESCE(?,avatar_url), cover_url=COALESCE(?,cover_url),
-                bio=CASE WHEN ?!='' THEN ? ELSE bio END, expires_at=?, last_checked=?, paused=0
+                bio=CASE WHEN ?!='' THEN ? ELSE bio END, expires_at=?, last_checked=?, fail_streak=?, paused=0
             WHERE id=?
             """,
-            (note or "", info["status"], info["avatar"], info["cover"], info["bio"], info["bio"], exp_iso, created, wid),
+            (note or "", final_st, info["avatar"], info["cover"], info["bio"], info["bio"], exp_iso, created, streak, wid),
         )
         conn.commit()
         row = cur.execute("SELECT * FROM watches WHERE id=?", (wid,)).fetchone()
         conn.close()
-        log_history(wid, f"Cập nhật lại ({info['status']}, hạn: {dur_label})")
+        log_history(wid, f"Cập nhật lại ({final_st}, hạn: {dur_label})")
         return row
 
+    final_st, streak = resolve_status_safe("UNKNOWN", 0, info["status"], is_new_record=True)
     cur.execute(
         """
-        INSERT INTO watches (chat_id, platform, uid, note, status, avatar_url, cover_url, bio, expires_at, created_at, last_checked)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO watches (chat_id, platform, uid, note, status, avatar_url, cover_url, bio, expires_at, created_at, last_checked, fail_streak)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
-        (chat_id, platform, uid, note, info["status"], info["avatar"], info["cover"], info["bio"], exp_iso, created, created),
+        (chat_id, platform, uid, note, final_st, info["avatar"], info["cover"], info["bio"], exp_iso, created, created, streak),
     )
     wid = cur.lastrowid
     conn.commit()
     row = cur.execute("SELECT * FROM watches WHERE id = ?", (wid,)).fetchone()
     conn.close()
-    log_history(wid, f"Thêm ({info['status']}, hạn: {dur_label})")
+    log_history(wid, f"Thêm ({final_st}, hạn: {dur_label})")
     return row
 
 
@@ -459,7 +566,7 @@ def main_menu_kb() -> InlineKeyboardMarkup:
 
 def format_card(row: tuple) -> str:
     wid, _, platform, uid, note, status, _, _, cover, bio, exp_iso, created, checked, _ = row
-    badge = "🟢 LIVE" if status == "LIVE" else ("🔴 DIE" if status == "DIE" else "⚪ ?")
+    badge = "🟢 LIVE" if status == "LIVE" else ("🔴 DIE" if status == "DIE" else "⚪ CHƯA RÕ (GIỮ KÈO)")
     exp_txt = "Vĩnh viễn" if not exp_iso else datetime.fromisoformat(exp_iso).strftime("%d/%m/%Y %H:%M")
     link = f"https://www.tiktok.com/@{uid}" if platform == "TIKTOK" else f"https://www.facebook.com/{uid}"
     return (
@@ -500,7 +607,7 @@ async def tele_sand_dissolve_delete(update: Update, context: ContextTypes.DEFAUL
         except Exception:
             pass
 
-    context.application.create_task(_cleanup())
+    asyncio.create_task(_cleanup())
 
 
 async def tele_syntax_error_autodel(update: Update, context: ContextTypes.DEFAULT_TYPE, err: str, ttl: float = 5.0):
@@ -515,22 +622,17 @@ async def tele_syntax_error_autodel(update: Update, context: ContextTypes.DEFAUL
         except Exception:
             pass
 
-    context.application.create_task(_auto_del())
+    asyncio.create_task(_auto_del())
 
 
 async def bot_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await tele_sand_dissolve_delete(update, context, delay=0.5)
     await update.effective_chat.send_message(
-        "🟣 *📌MNgoc Check UID📊🔍 *\n"
+        "🟣 *MNgocMMO WATCHER (VIP PRO • FREE 100%)*\n"
         "• `/addtik uid | ghi chú | 1h..30d|vĩnh viễn`\n"
         "• `/addfb uid | ghi chú | 1h..30d|vĩnh viễn`\n"
-        "• `/list`\n"
-        "• `/stats`\n"
-        "• `/checkall`\n"
-        "• `/pause <ID>`\n" 
-        "• `/resume <ID>`\n"
-        "• `/del <ID>`\n"
-        "• `/history <ID>`",
+        "• `/list` • `/stats` • `/checkall`\n"
+        "• `/pause <ID>` • `/resume <ID>` • `/del <ID>` • `/history <ID>`",
         parse_mode="Markdown",
         reply_markup=main_menu_kb(),
     )
@@ -603,7 +705,7 @@ async def bot_list(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.effective_chat.send_message("Danh sách trống.")
         return
     lines = [
-        f"{'⏸' if p else ('🟢' if s=='LIVE' else '🔴')} `#{i}` {plat} `{u}` — {n or '-'}"
+        f"{'⏸' if p else ('🟢' if s=='LIVE' else ('🔴' if s=='DIE' else '⚪'))} `#{i}` {plat} `{u}` — {n or '-'}"
         for i, plat, u, s, p, n in rows
     ]
     await update.effective_chat.send_message("📌 *DANH SÁCH THEO DÕI*\n" + "\n".join(lines), parse_mode="Markdown")
@@ -652,15 +754,7 @@ async def run_check_all(chat_id: int, bot) -> str:
             lines.append(f"⏸ `#{wid}` {platform} `{uid}`")
             continue
         info = await check_target(platform, uid)
-        new_st = info["status"]
-        final_st = old_st
-        new_streak = streak
-        if new_st == "LIVE":
-            final_st, new_streak = "LIVE", 0
-        elif new_st == "DIE":
-            new_streak = streak + 1
-            if new_streak >= 2 or old_st == "UNKNOWN":
-                final_st = "DIE"
+        final_st, new_streak = resolve_status_safe(old_st, streak, info["status"], is_new_record=False)
         conn = sqlite3.connect(DB_PATH)
         conn.execute(
             """
@@ -671,7 +765,7 @@ async def run_check_all(chat_id: int, bot) -> str:
         )
         conn.commit()
         conn.close()
-        if old_st != "UNKNOWN" and final_st != old_st:
+        if old_st in ("LIVE", "DIE") and final_st != old_st and final_st in ("LIVE", "DIE"):
             ev = "🟢 LIVE BACK" if final_st == "LIVE" else "🔴 DIE (vẫn giữ theo dõi)"
             log_history(wid, ev)
             await bot.send_message(chat_id=chat_id, text=f"🚨 *#{wid}* {platform} `{uid}`: {old_st} ➡️ *{final_st}*", parse_mode="Markdown")
@@ -746,8 +840,9 @@ def run_bot_thread(with_web: bool = False):
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
     init_db()
+
     async def _post_init(a: Application):
-        a.create_task(bg_worker(a))
+        asyncio.create_task(bg_worker(a))
 
     app = Application.builder().token(BOT_TOKEN).post_init(_post_init).build()
     app.add_handler(CommandHandler("start", bot_start))
@@ -784,20 +879,20 @@ def run_cmd_loop():
             return
         loop = asyncio.new_event_loop()
         for row in rows:
-            wid, _, plat, uid, note, old_st, paused, _, _, _, _, _, _, _ = row
+            wid, _, plat, uid, note, old_st, paused, _, _, _, _, _, _, streak = row
             if paused:
                 print(f"  {P_LITE}PAUSE{RESET} | #{wid} | {plat} | {uid} | {note or '-'}")
                 continue
             info = loop.run_until_complete(check_target(plat, uid))
-            st = info["status"] if info["status"] != "UNKNOWN" else old_st
+            st, new_streak = resolve_status_safe(old_st, streak, info["status"], is_new_record=False)
             conn = sqlite3.connect(DB_PATH)
             conn.execute(
-                "UPDATE watches SET status=?, last_checked=?, bio=CASE WHEN ?!='' THEN ? ELSE bio END WHERE id=?",
-                (st, now_str(), info["bio"], info["bio"], wid),
+                "UPDATE watches SET status=?, last_checked=?, fail_streak=?, bio=CASE WHEN ?!='' THEN ? ELSE bio END WHERE id=?",
+                (st, now_str(), new_streak, info["bio"], info["bio"], wid),
             )
             conn.commit()
             conn.close()
-            badge = f"{GRN_FG}LIVE{RESET}" if st == "LIVE" else f"{RED_FG}DIE{RESET}"
+            badge = f"{GRN_FG}LIVE{RESET}" if st == "LIVE" else (f"{RED_FG}DIE{RESET}" if st == "DIE" else f"{P_LITE}UNKNOWN{RESET}")
             print(f"  {badge} | #{wid} | {plat} | {uid} | {note or '-'}")
         loop.close()
 
@@ -828,7 +923,7 @@ def run_cmd_loop():
 
         if choice == "1":
             try:
-                raw = input(f"{P_LITE}Vui lòng thêm ID tài khoản Tik/FB (vd: @idtaikhoan | ghi chú | 7d): {RESET}").strip()
+                raw = input(f"{P_LITE}Vui lòng thêm ID tài khoản Tik/FB (vd: @nguyen216 | ghi chú | 7d): {RESET}").strip()
             except (EOFError, KeyboardInterrupt):
                 continue
             erase_last_lines(1)
