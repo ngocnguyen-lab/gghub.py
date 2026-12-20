@@ -569,8 +569,8 @@ async def bot_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await tele_sand_dissolve_delete(update, context, delay=0.5)
     caption = (
          "🟣 *🌸MNgoc Check UID🇻🇳* 🟢🔴\n"
-        "`📌ZALO📲👇:\ n”
-        “•`0️⃣3️⃣4️⃣6️⃣9️⃣9️⃣1️⃣8️⃣6️⃣0️⃣`\n"
+        "`📌ZALO📲👇:\n"
+        "•`0️⃣3️⃣4️⃣6️⃣9️⃣9️⃣1️⃣8️⃣6️⃣0️⃣`\n"
         "• `/addtik uid \\| ghi chú \\| 1h\\.\\.30d\\|vĩnh viễn`\n"
         "• `/addfb uid \\| ghi chú \\| 1h\\.\\.30d\\|vĩnh viễn`\n"
         "• `/list`\n"
