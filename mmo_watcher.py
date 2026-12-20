@@ -20,14 +20,13 @@ try:
     from impot import nap_thu_vien
     nap_thu_vien()
 except ImportError as e:
-    raise SystemExit(
-        f"Thiếu file impot.py trong {_HERE}. Hãy đặt impot.py cạnh mmo_watcher.py ({e})"
-    )
+    raise SystemExit(f"Thiếu file impot.py trong {_HERE} ({e})")
 
 import httpx
 from flask import Flask
 from PIL import Image, ImageDraw
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto, Update
+from telegram.constants import ParseMode
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -40,10 +39,11 @@ from telegram.ext import (
 BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
 DB_PATH = os.environ.get("MMO_DB_PATH", os.path.join(_HERE, "mmo_watch.db"))
 SAND_GIF_PATH = os.path.join(_HERE, "sand_dissolve.gif")
+START_IMAGE_PATH = os.environ.get("START_IMAGE_PATH", os.path.join(_HERE, "start_banner.jpg"))
+RELAY_URL = os.environ.get("RELAY_URL", "").strip()
 TZ = ZoneInfo("Asia/Ho_Chi_Minh")
 CHECK_INTERVAL_SECONDS = int(os.environ.get("CHECK_INTERVAL_SECONDS", "300"))
 ENABLE_TELE_SAND_GIF = os.environ.get("ENABLE_TELE_SAND_GIF", "1") == "1"
-RELAY_URL = os.environ.get("RELAY_URL", "").strip()
 
 DURATION_MAP = {
     "1h": timedelta(hours=1),
@@ -65,12 +65,8 @@ HEADERS = {
     ),
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
     "Accept-Language": "vi-VN,vi;q=0.9,en-US;q=0.8",
-    "Sec-Fetch-Dest": "document",
-    "Sec-Fetch-Mode": "navigate",
-    "Sec-Fetch-Site": "none",
 }
 
-# --- ANSI TÍM ĐẬM ---
 P_DARK = "\033[38;5;53m"
 P_DEEP = "\033[38;5;90m"
 P_NEON = "\033[38;5;129m"
@@ -88,7 +84,6 @@ BANNER_ART = [
     "╚═╝     ╚═╝╚═╝  ╚═══╝ ╚═════╝  ╚═════╝  ╚═════╝    ╚═╝     ╚═╝╚═╝     ╚═╝ ╚═════╝ ",
 ]
 
-# --- FLASK HEALTH-CHECK (RENDER / UPTIMEROBOT) ---
 web_app = Flask(__name__)
 _web_started = False
 
@@ -134,74 +129,20 @@ def ensure_sand_gif(path: str = SAND_GIF_PATH) -> str | None:
                 y = rng.randint(0, h - 1)
                 if rng.random() < step * 0.08:
                     continue
-                col = rng.choice(palette)
-                size = 2 if rng.random() < 0.75 else 3
-                draw.rectangle([x, y, x + size, y + size], fill=col)
+                draw.rectangle([x, y, x + 2, y + 2], fill=rng.choice(palette))
             frames.append(img.convert("P", palette=Image.Palette.ADAPTIVE))
-        frames[0].save(
-            path,
-            save_all=True,
-            append_images=frames[1:],
-            duration=75,
-            loop=0,
-            optimize=True,
-        )
+        frames[0].save(path, save_all=True, append_images=frames[1:], duration=75, loop=0, optimize=True)
         return path
     except Exception:
         return None
 
 
-def enable_vt_win():
-    if os.name == "nt":
-        os.system("")
-
-
-def sand_dissolve_clear(lines: int = 10):
-    grains = ["░", "▒", "·", "∙", "✦", " "]
-    for frame in range(3):
-        buf = []
-        for _ in range(lines):
-            row = "".join(
-                (
-                    f"{P_DEEP if random.random() > 0.5 else P_DARK}{random.choice(grains)}{RESET}"
-                    if random.random() < 0.45
-                    else " "
-                )
-                for _ in range(68)
-            )
-            buf.append(row)
-        sys.stdout.write("\033[H" + "\n".join(buf) + "\n")
-        sys.stdout.flush()
-        time.sleep(0.055 if frame < 2 else 0.04)
-    sys.stdout.write("\033[2J\033[H")
-    sys.stdout.flush()
-
-
-def print_banner(status_note: str = "FREE 100% • MMO WATCHER"):
-    bg = "\033[48;5;53m"
-    sys.stdout.write("\033[2J\033[H")
-    for i, line in enumerate(BANNER_ART):
-        col = P_NEON if i % 2 == 0 else P_LITE
-        print(f"{bg}{col}{line}{RESET}")
-    print(f"{P_DEEP}{'━' * 84}{RESET}")
-    print(f"{P_LITE}  MNgocMMO  {P_DEEP}|{RESET}  {status_note}  {P_DEEP}|{RESET}  DB: {os.path.basename(DB_PATH)}")
-    print(f"{P_DEEP}{'━' * 84}{RESET}")
-
-
-def clear_below_banner(banner_rows: int = 10):
-    sys.stdout.write(f"\033[{banner_rows + 1};1H\033[J")
-    sys.stdout.flush()
-
-
-def erase_last_lines(count: int = 2):
-    for _ in range(count):
-        sys.stdout.write("\033[1A\033[2K")
-    sys.stdout.write("\r")
-    sys.stdout.flush()
-
-
 def now_str() -> str:
     return datetime.now(TZ).strftime("%d/%m/%Y %H:%M:%S")
+
+
+def esc_md2(text: str) -> str:
+    return re.sub(r"([_*\[\]()~`>#+\-=|{}.!])", r"\\\1", text or "")
 
 
 def init_db():
@@ -244,10 +185,7 @@ def init_db():
 
 def log_history(watch_id: int, event: str):
     conn = sqlite3.connect(DB_PATH)
-    conn.execute(
-        "INSERT INTO history (watch_id, event, created_at) VALUES (?, ?, ?)",
-        (watch_id, event, now_str()),
-    )
+    conn.execute("INSERT INTO history (watch_id, event, created_at) VALUES (?, ?, ?)", (watch_id, event, now_str()))
     conn.commit()
     conn.close()
 
@@ -295,7 +233,7 @@ def detect_platform_and_uid(raw_input: str) -> tuple[str | None, str]:
 
 def validate_add_payload(raw: str) -> tuple[bool, str, str, str, str | None]:
     if not raw.strip():
-        return False, "Thiếu UID/username. Cú pháp: <uid|link> | <ghi chú> | <1h|12h|24h|3d|7d|15d|30d|vĩnh viễn>", "", "", None
+        return False, "Thiếu UID/username. Cú pháp: <uid|link> | <ghi chú> | <1h..30d|vĩnh viễn>", "", "", None
     parts = [p.strip() for p in raw.split("|")]
     _, uid = detect_platform_and_uid(parts[0])
     if not re.fullmatch(r"[A-Za-z0-9._-]{2,64}", uid):
@@ -314,28 +252,11 @@ def _relay_wrap(target_url: str) -> str:
     return f"{RELAY_URL}{sep}url={quote(target_url, safe='')}"
 
 
-async def _fetch_text(client: httpx.AsyncClient, url: str) -> tuple[int, str, str]:
-    r = await client.get(_relay_wrap(url))
-    return r.status_code, str(r.url), r.text
-
-
 def _is_challenge_or_login(html: str, final_url: str) -> bool:
     low = html.lower()
-    url_low = final_url.lower()
-    markers = (
-        "captcha",
-        "verify your identity",
-        "sec_waf_captcha",
-        "login_form",
-        "checkpoint",
-        "two_step_verification",
-        "m_login_upsell",
-        "đăng nhập vào facebook",
-        "log in to facebook",
-    )
-    if any(m in low for m in markers):
+    if any(k in low for k in ("captcha", "verify your identity", "sec_waf_captcha", "login_form", "checkpoint")):
         return True
-    if "/login" in url_low or "checkpoint" in url_low:
+    if "/login" in final_url.lower() or "checkpoint" in final_url.lower():
         return True
     return False
 
@@ -344,79 +265,62 @@ async def fetch_tiktok_profile(username: str) -> dict:
     username = username.lstrip("@").strip()
     profile_url = f"https://www.tiktok.com/@{username}"
     oembed_url = f"https://www.tiktok.com/oembed?url={quote(profile_url, safe='')}"
-
     try:
         async with httpx.AsyncClient(timeout=14, follow_redirects=True, headers=HEADERS) as client:
-            # Tầng 1: oEmbed (ít bị chặn datacenter hơn trang profile)
             try:
                 ro = await client.get(_relay_wrap(oembed_url))
                 if ro.status_code == 200:
                     data = ro.json()
                     if data.get("author_name") or data.get("title"):
-                        return {
-                            "status": "LIVE",
-                            "avatar": data.get("thumbnail_url"),
-                            "cover": None,
-                            "bio": data.get("title") or "",
-                        }
+                        return {"status": "LIVE", "avatar": data.get("thumbnail_url"), "cover": None, "bio": data.get("title") or ""}
                 elif ro.status_code == 404:
                     return {"status": "DIE", "avatar": None, "cover": None, "bio": ""}
             except Exception:
                 pass
-
-            # Tầng 2: HTML profile
-            code, final_url, html = await _fetch_text(client, profile_url)
-            if code == 404:
+            r = await client.get(_relay_wrap(profile_url))
+            if r.status_code == 404:
                 return {"status": "DIE", "avatar": None, "cover": None, "bio": ""}
-            if code in (403, 429) or _is_challenge_or_login(html, final_url):
+            if r.status_code in (403, 429) or _is_challenge_or_login(r.text, str(r.url)):
                 return {"status": "UNKNOWN", "avatar": None, "cover": None, "bio": ""}
-
-            if any(k in html for k in ['"statusCode":10202', '"statusCode":10221', "Couldn't find this account"]):
+            if any(k in r.text for k in ['"statusCode":10202', '"statusCode":10221', "Couldn't find this account"]):
                 return {"status": "DIE", "avatar": None, "cover": None, "bio": ""}
-
-            m_script = re.search(
-                r'<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__" type="application/json">(.*?)</script>',
-                html,
-                re.S,
-            )
+            m_script = re.search(r'<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__" type="application/json">(.*?)</script>', r.text, re.S)
             if m_script:
                 data = json.loads(m_script.group(1))
-                user_detail = data.get("__DEFAULT_SCOPE__", {}).get("webapp.user-detail", {})
-                user = user_detail.get("userInfo", {}).get("user", {})
-                if user_detail.get("statusCode") in (10202, 10221):
+                ud = data.get("__DEFAULT_SCOPE__", {}).get("webapp.user-detail", {})
+                user = ud.get("userInfo", {}).get("user", {})
+                if ud.get("statusCode") in (10202, 10221):
                     return {"status": "DIE", "avatar": None, "cover": None, "bio": ""}
                 if user:
-                    return {
-                        "status": "LIVE",
-                        "avatar": user.get("avatarLarger") or user.get("avatarMedium"),
-                        "cover": None,
-                        "bio": user.get("signature") or "",
-                    }
-
-            m_av = re.search(r'"avatarLarger":"([^"]+)"', html) or re.search(r'"avatarMedium":"([^"]+)"', html)
-            if m_av:
-                avatar = m_av.group(1).replace("\\u002F", "/")
-                m_bio = re.search(r'"signature":"([^"]*)"', html)
-                bio = m_bio.group(1).encode("utf-8").decode("unicode_escape", errors="ignore") if m_bio else ""
-                return {"status": "LIVE", "avatar": avatar, "cover": None, "bio": bio}
-
+                    return {"status": "LIVE", "avatar": user.get("avatarLarger") or user.get("avatarMedium"), "cover": None, "bio": user.get("signature") or ""}
             return {"status": "UNKNOWN", "avatar": None, "cover": None, "bio": ""}
     except Exception:
         return {"status": "UNKNOWN", "avatar": None, "cover": None, "bio": ""}
 
 
+def _extract_fb_cover(html: str) -> str | None:
+    for pat in (
+        r'"cover_photo":\s*\{.*?"uri"\s*:\s*"([^"]+)"',
+        r'"coverPhotoData"\s*:\s*\{.*?"uri"\s*:\s*"([^"]+)"',
+        r'data-testid="cover-photo"[^>]*>.*?<img[^>]+src="([^"]+)"',
+    ):
+        m = re.search(pat, html, re.S)
+        if m:
+            url = m.group(1).replace("\\/", "/").replace("&amp;", "&")
+            if url.startswith("http"):
+                return url
+    return None
+
+
 async def fetch_facebook_profile(uid: str) -> dict:
     uid = uid.strip()
     avatar, cover, bio = None, None, ""
-    pic_url = f"https://graph.facebook.com/{uid}/picture?type=large&redirect=false"
     die_signals = 0
     live_signals = 0
-
     try:
         async with httpx.AsyncClient(timeout=14, follow_redirects=True, headers=HEADERS) as client:
-            # Tầng 1: Graph picture
             try:
-                rp = await client.get(_relay_wrap(pic_url))
+                rp = await client.get(_relay_wrap(f"https://graph.facebook.com/{uid}/picture?type=large&redirect=false"))
                 if rp.status_code == 200:
                     payload = rp.json().get("data", {})
                     avatar = payload.get("url")
@@ -424,32 +328,29 @@ async def fetch_facebook_profile(uid: str) -> dict:
                         live_signals += 1
             except Exception:
                 pass
-
-            # Tầng 2: mbasic / www
-            for base in (f"https://mbasic.facebook.com/{uid}", f"https://www.facebook.com/{uid}"):
-                code, final_url, html = await _fetch_text(client, base)
-                if code == 404:
+            for base in (f"https://www.facebook.com/{uid}", f"https://mbasic.facebook.com/{uid}"):
+                r = await client.get(_relay_wrap(base))
+                if r.status_code == 404:
                     die_signals += 1
                     continue
-                if code in (403, 429) or _is_challenge_or_login(html, final_url):
+                if r.status_code in (403, 429) or _is_challenge_or_login(r.text, str(r.url)):
                     continue
-                if "This content isn't available" in html or "Trang này không khả dụng" in html:
+                if "This content isn't available" in r.text or "Trang này không khả dụng" in r.text:
                     die_signals += 1
                     continue
-
-                m_desc = re.search(r'<meta name="description" content="([^"]*)"', html)
-                if m_desc and m_desc.group(1).strip():
-                    bio = m_desc.group(1).strip()
+                if not bio:
+                    m_desc = re.search(r'<meta name="description" content="([^"]*)"', r.text)
+                    if m_desc and m_desc.group(1).strip():
+                        bio = m_desc.group(1).strip()
+                        live_signals += 1
+                if not cover:
+                    cover = _extract_fb_cover(r.text)
+                    if cover:
+                        live_signals += 1
+                if "content_owner_id_new" in r.text or "profile_id" in r.text:
                     live_signals += 1
-                m_cov = re.search(r'"cover_photo":\{"photo":\{"image":\{"uri":"([^"]+)"', html)
-                if m_cov:
-                    cover = m_cov.group(1).replace("\\/", "/")
-                    live_signals += 1
-                if "content_owner_id_new" in html or f'entity_id":"{uid}"' in html or "profile_id" in html:
-                    live_signals += 1
-                if live_signals > 0:
+                if live_signals > 0 and (cover or "mbasic" in base):
                     break
-
         if live_signals > 0:
             return {"status": "LIVE", "avatar": avatar, "cover": cover, "bio": bio}
         if die_signals >= 2:
@@ -468,42 +369,26 @@ def resolve_status_safe(old_status: str, old_streak: int, new_status: str, is_ne
         return "LIVE", 0
     if new_status == "UNKNOWN":
         return ("UNKNOWN" if is_new_record else old_status), old_streak
-    # new_status == "DIE"
     streak = old_streak + 1
-    if is_new_record:
-        return "DIE", streak
-    if streak >= 2:
+    if is_new_record or streak >= 2:
         return "DIE", streak
     return old_status, streak
 
 
-def db_add_watch(chat_id: int, platform: str, uid: str, note: str, dur_raw: str | None, info: dict) -> tuple:
-    dur_label, exp_iso = parse_duration(dur_raw)
-    created = now_str()
+def db_add_watch_if_new(chat_id: int, platform: str, uid: str, note: str, dur_raw: str | None, info: dict) -> tuple[bool, tuple]:
+    """Trả về (is_new, row). Nếu UID đã tồn tại trong chat_id + platform thì không tạo mới."""
     conn = sqlite3.connect(DB_PATH)
     cur = conn.cursor()
     existing = cur.execute(
-        "SELECT id, status, fail_streak FROM watches WHERE chat_id=? AND platform=? AND uid=?",
+        "SELECT * FROM watches WHERE chat_id=? AND platform=? AND uid=?",
         (chat_id, platform, uid),
     ).fetchone()
     if existing:
-        wid, old_st, old_streak = existing
-        final_st, streak = resolve_status_safe(old_st, old_streak, info["status"], is_new_record=False)
-        cur.execute(
-            """
-            UPDATE watches
-            SET note=?, status=?, avatar_url=COALESCE(?,avatar_url), cover_url=COALESCE(?,cover_url),
-                bio=CASE WHEN ?!='' THEN ? ELSE bio END, expires_at=?, last_checked=?, fail_streak=?, paused=0
-            WHERE id=?
-            """,
-            (note or "", final_st, info["avatar"], info["cover"], info["bio"], info["bio"], exp_iso, created, streak, wid),
-        )
-        conn.commit()
-        row = cur.execute("SELECT * FROM watches WHERE id=?", (wid,)).fetchone()
         conn.close()
-        log_history(wid, f"Cập nhật lại ({final_st}, hạn: {dur_label})")
-        return row
+        return False, existing
 
+    dur_label, exp_iso = parse_duration(dur_raw)
+    created = now_str()
     final_st, streak = resolve_status_safe("UNKNOWN", 0, info["status"], is_new_record=True)
     cur.execute(
         """
@@ -517,7 +402,7 @@ def db_add_watch(chat_id: int, platform: str, uid: str, note: str, dur_raw: str 
     row = cur.execute("SELECT * FROM watches WHERE id = ?", (wid,)).fetchone()
     conn.close()
     log_history(wid, f"Thêm ({final_st}, hạn: {dur_label})")
-    return row
+    return True, row
 
 
 def db_delete_watch(chat_id: int, target: str) -> int:
@@ -548,7 +433,6 @@ def db_set_pause(chat_id: int, target: str, paused: int) -> int:
     return n
 
 
-# --- TELEGRAM BOT ---
 def main_menu_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         [
@@ -564,19 +448,42 @@ def main_menu_kb() -> InlineKeyboardMarkup:
     )
 
 
-def format_card(row: tuple) -> str:
+def format_card_md2(row: tuple, spoiler_uid: bool = False) -> str:
     wid, _, platform, uid, note, status, _, _, cover, bio, exp_iso, created, checked, _ = row
-    badge = "🟢 LIVE" if status == "LIVE" else ("🔴 DIE" if status == "DIE" else "⚪ CHƯA RÕ (GIỮ KÈO)")
+    badge = "🟢 LIVE" if status == "LIVE" else ("🔴 DIE" if status == "DIE" else "⚪ CHƯA RÕ")
     exp_txt = "Vĩnh viễn" if not exp_iso else datetime.fromisoformat(exp_iso).strftime("%d/%m/%Y %H:%M")
     link = f"https://www.tiktok.com/@{uid}" if platform == "TIKTOK" else f"https://www.facebook.com/{uid}"
+    uid_part = f"||{esc_md2(uid)}||" if spoiler_uid else f"`{esc_md2(uid)}`"
     return (
-        f"🆔 ID: `#{wid}` | `{uid}` - [{platform}]({link})\n"
-        f"📌 Trạng thái: {badge}\n"
-        f"📝 Ghi chú: {note or '-'}\n"
-        f"🧬 Tiểu sử: {bio or '-'}\n"
-        f"🖼 Ảnh nền/bìa: {cover or 'Không công khai'}\n"
-        f"⏳ Hạn: {exp_txt} | 📅 {created}\n"
-        f"⏱ Check: {checked or '-'} | 🆓 FREE 100%"
+        f"🆔 ID: `\\#{wid}` \\| {uid_part} \\- [{esc_md2(platform)}]({link})\n"
+        f"📌 Trạng thái: {esc_md2(badge)}\n"
+        f"📝 Ghi chú: {esc_md2(note or '-')}\n"
+        f"🧬 Tiểu sử: {esc_md2(bio or '-')}\n"
+        f"🖼 Ảnh bìa: {esc_md2(cover or 'Không công khai')}\n"
+        f"⏳ Hạn: {esc_md2(exp_txt)} \\| 📅 {esc_md2(created)}\n"
+        f"⏱ Check: {esc_md2(checked or '-')}"
+    )
+
+
+async def send_photo_safe(bot, chat_id: int, photo: str | None, caption_md2: str, spoiler: bool = False, reply_markup=None):
+    if photo:
+        try:
+            await bot.send_photo(
+                chat_id=chat_id,
+                photo=photo,
+                caption=caption_md2,
+                parse_mode=ParseMode.MARKDOWN_V2,
+                has_spoiler=spoiler,
+                reply_markup=reply_markup,
+            )
+            return
+        except Exception:
+            pass
+    await bot.send_message(
+        chat_id=chat_id,
+        text=caption_md2,
+        parse_mode=ParseMode.MARKDOWN_V2,
+        reply_markup=reply_markup,
     )
 
 
@@ -627,15 +534,30 @@ async def tele_syntax_error_autodel(update: Update, context: ContextTypes.DEFAUL
 
 async def bot_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await tele_sand_dissolve_delete(update, context, delay=0.5)
-    await update.effective_chat.send_message(
-        "🟣 *MNgocMMO WATCHER (VIP PRO • FREE 100%)*\n"
-        "• `/addtik uid | ghi chú | 1h..30d|vĩnh viễn`\n"
-        "• `/addfb uid | ghi chú | 1h..30d|vĩnh viễn`\n"
-        "• `/list` • `/stats` • `/checkall`\n"
-        "• `/pause <ID>` • `/resume <ID>` • `/del <ID>` • `/history <ID>`",
-        parse_mode="Markdown",
-        reply_markup=main_menu_kb(),
+    caption = (
+        "🟣 *MNgoc Check UID* \n"
+        "• `📌ZALO:0️⃣3️⃣4️⃣6️⃣9️⃣9️⃣1️⃣8️⃣6️⃣0️⃣`\n"
+        "• `/addtik uid \\| ghi chú \\| 1h\\.\\.30d\\|vĩnh viễn`\n"
+        "• `/addfb uid \\| ghi chú \\| 1h\\.\\.30d\\|vĩnh viễn`\n"
+        "• `/list`\n"
+        "• `/stats`\n"
+        "• `/checkall`\n"
+        "• `/pause <ID>`\n" 
+        "• `/resume <ID>`\n" 
+        "• `/del <ID>`\n" 
+        "• `/history <ID>`"
     )
+    photo_arg = None
+    if START_IMAGE_PATH and os.path.exists(START_IMAGE_PATH):
+        with open(START_IMAGE_PATH, "rb") as f:
+            await update.effective_chat.send_photo(
+                photo=f.read(),
+                caption=caption,
+                parse_mode=ParseMode.MARKDOWN_V2,
+                reply_markup=main_menu_kb(),
+            )
+        return
+    await send_photo_safe(update.get_bot(), update.effective_chat.id, photo_arg, caption, spoiler=False, reply_markup=main_menu_kb())
 
 
 async def bot_add_common(update: Update, context: ContextTypes.DEFAULT_TYPE, platform: str):
@@ -646,15 +568,20 @@ async def bot_add_common(update: Update, context: ContextTypes.DEFAULT_TYPE, pla
         return
     await tele_sand_dissolve_delete(update, context)
     info = await check_target(platform, uid)
-    row = db_add_watch(update.effective_chat.id, platform, uid, note, dur_raw, info)
-    caption = format_card(row)
-    if info["avatar"]:
-        try:
-            await update.effective_chat.send_photo(photo=info["avatar"], caption=caption, parse_mode="Markdown")
-            return
-        except Exception:
-            pass
-    await update.effective_chat.send_message(caption, parse_mode="Markdown")
+    is_new, row = db_add_watch_if_new(update.effective_chat.id, platform, uid, note, dur_raw, info)
+    if not is_new:
+        wid, _, _, _, _, st, _, av, _, _, _, _, _, _ = row
+        msg = f"⚠️ *UID đã tồn tại* trong danh sách: ID `\\#{wid}` \\| ||{esc_md2(uid)}|| \\| {esc_md2(st)}"
+        await send_photo_safe(update.get_bot(), update.effective_chat.id, av, msg, spoiler=(st == "DIE"))
+        return
+    is_die = row[5] == "DIE"
+    await send_photo_safe(
+        update.get_bot(),
+        update.effective_chat.id,
+        info["avatar"] or row[7],
+        format_card_md2(row, spoiler_uid=is_die),
+        spoiler=is_die,
+    )
 
 
 async def bot_addtik(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -672,10 +599,7 @@ async def bot_del(update: Update, context: ContextTypes.DEFAULT_TYPE):
     target = context.args[0]
     await tele_sand_dissolve_delete(update, context)
     n = db_delete_watch(update.effective_chat.id, target)
-    await update.effective_chat.send_message(
-        f"🗑 Đã xoá `{target}`." if n else f"Không tìm thấy `{target}`.",
-        parse_mode="Markdown",
-    )
+    await update.effective_chat.send_message(f"🗑 Đã xoá `{target}`." if n else f"Không tìm thấy `{target}`.", parse_mode="Markdown")
 
 
 async def bot_pause(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -720,7 +644,7 @@ async def bot_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
     paused = conn.execute("SELECT COUNT(*) FROM watches WHERE chat_id=? AND paused=1", (cid,)).fetchone()[0]
     conn.close()
     await update.effective_chat.send_message(
-        f"📊 *THỐNG KÊ MNgocMMO*\n• Tổng: *{total}*\n• LIVE: *{live}*\n• DIE (chờ LIVE): *{die}*\n• Tạm dừng: *{paused}*",
+        f"📊 *THỐNG KÊ MNgocMMO*\n• Tổng: *{total}*\n• LIVE: *{live}*\n• DIE: *{die}*\n• Tạm dừng: *{paused}*",
         parse_mode="Markdown",
     )
 
@@ -736,8 +660,10 @@ async def bot_history(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not rows:
         await update.effective_chat.send_message(f"Không có lịch sử cho `#{wid}`.", parse_mode="Markdown")
         return
-    txt = "\n".join(f"• `{t}` — {ev}" for ev, t in rows)
-    await update.effective_chat.send_message(f"🕒 *LỊCH SỬ #{wid}*\n{txt}", parse_mode="Markdown")
+    await update.effective_chat.send_message(
+        f"🕒 *LỊCH SỬ #{wid}*\n" + "\n".join(f"• `{t}` — {ev}" for ev, t in rows),
+        parse_mode="Markdown",
+    )
 
 
 async def run_check_all(chat_id: int, bot) -> str:
@@ -749,26 +675,32 @@ async def run_check_all(chat_id: int, bot) -> str:
         return "Danh sách đang trống."
     lines = []
     for row in rows:
-        wid, _, platform, uid, note, old_st, paused, _, _, _, _, _, _, streak = row
+        wid, _, platform, uid, note, old_st, paused, old_av, old_cov, _, _, _, _, streak = row
         if paused:
             lines.append(f"⏸ `#{wid}` {platform} `{uid}`")
             continue
         info = await check_target(platform, uid)
         final_st, new_streak = resolve_status_safe(old_st, streak, info["status"], is_new_record=False)
+        keep_av = old_av if final_st == "DIE" else (info["avatar"] or old_av)
+        keep_cov = old_cov if final_st == "DIE" else (info["cover"] or old_cov)
         conn = sqlite3.connect(DB_PATH)
         conn.execute(
             """
-            UPDATE watches SET status=?, avatar_url=COALESCE(?,avatar_url), cover_url=COALESCE(?,cover_url),
+            UPDATE watches SET status=?, avatar_url=?, cover_url=?,
                 bio=CASE WHEN ? != '' THEN ? ELSE bio END, last_checked=?, fail_streak=? WHERE id=?
             """,
-            (final_st, info["avatar"], info["cover"], info["bio"], info["bio"], now_str(), new_streak, wid),
+            (final_st, keep_av, keep_cov, info["bio"], info["bio"], now_str(), new_streak, wid),
         )
         conn.commit()
         conn.close()
         if old_st in ("LIVE", "DIE") and final_st != old_st and final_st in ("LIVE", "DIE"):
-            ev = "🟢 LIVE BACK" if final_st == "LIVE" else "🔴 DIE (vẫn giữ theo dõi)"
+            ev = "🟢 LIVE BACK" if final_st == "LIVE" else "🔴 DIE"
             log_history(wid, ev)
-            await bot.send_message(chat_id=chat_id, text=f"🚨 *#{wid}* {platform} `{uid}`: {old_st} ➡️ *{final_st}*", parse_mode="Markdown")
+            alert = (
+                f"🚨 *\\#{wid}* {esc_md2(platform)} ||{esc_md2(uid)}||: "
+                f"{esc_md2(old_st)} ➡️ *{esc_md2(final_st)}*"
+            )
+            await send_photo_safe(bot, chat_id, keep_av, alert, spoiler=(final_st == "DIE"))
         icon = "🟢 LIVE" if final_st == "LIVE" else ("🔴 DIE" if final_st == "DIE" else "⚪ ?")
         lines.append(f"{icon} | `#{wid}` | {platform} `{uid}` | {note or '-'}")
         await asyncio.sleep(1.0)
@@ -785,21 +717,20 @@ async def bot_checkall(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def bot_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     await q.answer()
-    data = q.data
     cid = q.message.chat_id
-    if data == "checkall":
+    if q.data == "checkall":
         m = await q.message.reply_text("⏳ Đang check toàn bộ...")
         rep = await run_check_all(cid, context.bot)
         await m.edit_text(f"📋 *CHECK TOÀN BỘ*\n{rep[:3800]}", parse_mode="Markdown")
-    elif data == "stats":
+    elif q.data == "stats":
         conn = sqlite3.connect(DB_PATH)
         total = conn.execute("SELECT COUNT(*) FROM watches WHERE chat_id=?", (cid,)).fetchone()[0]
         live = conn.execute("SELECT COUNT(*) FROM watches WHERE chat_id=? AND status='LIVE'", (cid,)).fetchone()[0]
         die = conn.execute("SELECT COUNT(*) FROM watches WHERE chat_id=? AND status='DIE'", (cid,)).fetchone()[0]
         conn.close()
         await q.message.reply_text(f"📊 Tổng: *{total}* | 🟢 LIVE: *{live}* | 🔴 DIE: *{die}*", parse_mode="Markdown")
-    elif data.startswith("menu:"):
-        plat = data.split(":")[1]
+    elif q.data.startswith("menu:"):
+        plat = q.data.split(":")[1]
         conn = sqlite3.connect(DB_PATH)
         rows = conn.execute("SELECT id, uid, status, note FROM watches WHERE chat_id=? AND platform=? ORDER BY id DESC LIMIT 20", (cid, plat)).fetchall()
         conn.close()
@@ -830,7 +761,6 @@ def run_bot_thread(with_web: bool = False):
     if with_web or os.environ.get("RENDER"):
         start_web_server()
     if not BOT_TOKEN:
-        print(f"{P_LITE}[BOT] Chưa đặt TELEGRAM_BOT_TOKEN (chỉ chạy web/CMD nếu có).{RESET}")
         if with_web or os.environ.get("RENDER"):
             while True:
                 time.sleep(60)
@@ -845,181 +775,112 @@ def run_bot_thread(with_web: bool = False):
         asyncio.create_task(bg_worker(a))
 
     app = Application.builder().token(BOT_TOKEN).post_init(_post_init).build()
-    app.add_handler(CommandHandler("start", bot_start))
-    app.add_handler(CommandHandler("addtik", bot_addtik))
-    app.add_handler(CommandHandler("addfb", bot_addfb))
-    app.add_handler(CommandHandler("del", bot_del))
-    app.add_handler(CommandHandler("pause", bot_pause))
-    app.add_handler(CommandHandler("resume", bot_resume))
-    app.add_handler(CommandHandler("list", bot_list))
-    app.add_handler(CommandHandler("stats", bot_stats))
-    app.add_handler(CommandHandler("history", bot_history))
-    app.add_handler(CommandHandler("checkall", bot_checkall))
+    for cmd, fn in (
+        ("start", bot_start),
+        ("addtik", bot_addtik),
+        ("addfb", bot_addfb),
+        ("del", bot_del),
+        ("pause", bot_pause),
+        ("resume", bot_resume),
+        ("list", bot_list),
+        ("stats", bot_stats),
+        ("history", bot_history),
+        ("checkall", bot_checkall),
+    ):
+        app.add_handler(CommandHandler(cmd, fn))
     app.add_handler(CallbackQueryHandler(bot_callback))
     app.add_handler(MessageHandler(filters.COMMAND, bot_unknown_cmd))
     app.run_polling(stop_signals=None)
 
 
-# --- CMD INTERACTIVE ---
 def run_cmd_loop():
-    enable_vt_win()
+    if os.name == "nt":
+        os.system("")
     init_db()
     cleanup_expired()
     local_chat_id = 0
-    banner_rows = len(BANNER_ART) + 3
-    print_banner("CMD + BOT SYNC • CHỌN 1 / 2 / 3 / 4 / 5")
-
-    def cmd_check_all_sync():
-        cleanup_expired()
-        conn = sqlite3.connect(DB_PATH)
-        rows = conn.execute("SELECT * FROM watches ORDER BY id DESC").fetchall()
-        conn.close()
-        if not rows:
-            print(f"  {P_LITE}Danh sách đang trống.{RESET}")
-            return
-        loop = asyncio.new_event_loop()
-        for row in rows:
-            wid, _, plat, uid, note, old_st, paused, _, _, _, _, _, _, streak = row
-            if paused:
-                print(f"  {P_LITE}PAUSE{RESET} | #{wid} | {plat} | {uid} | {note or '-'}")
-                continue
-            info = loop.run_until_complete(check_target(plat, uid))
-            st, new_streak = resolve_status_safe(old_st, streak, info["status"], is_new_record=False)
-            conn = sqlite3.connect(DB_PATH)
-            conn.execute(
-                "UPDATE watches SET status=?, last_checked=?, fail_streak=?, bio=CASE WHEN ?!='' THEN ? ELSE bio END WHERE id=?",
-                (st, now_str(), new_streak, info["bio"], info["bio"], wid),
-            )
-            conn.commit()
-            conn.close()
-            badge = f"{GRN_FG}LIVE{RESET}" if st == "LIVE" else (f"{RED_FG}DIE{RESET}" if st == "DIE" else f"{P_LITE}UNKNOWN{RESET}")
-            print(f"  {badge} | #{wid} | {plat} | {uid} | {note or '-'}")
-        loop.close()
-
+    print_banner("CMD + BOT SYNC")
     last_output = ""
-
     while True:
-        clear_below_banner(banner_rows)
+        sys.stdout.write(f"\033[{len(BANNER_ART) + 4};1H\033[J")
         if last_output:
             print(last_output)
-            print(f"{P_DEEP}{'─' * 84}{RESET}")
-
-        print(
-            f"  {P_NEON}[1]{RESET} Add UID   {P_NEON}[2]{RESET} Delete   "
-            f"{P_NEON}[3]{RESET} Check all   {P_NEON}[4]{RESET} List   "
-            f"{P_NEON}[5]{RESET} Stats   {P_DEEP}[0] Exit{RESET}"
-        )
+        print(f"  {P_NEON}[1]{RESET} Add UID  {P_NEON}[2]{RESET} Delete  {P_NEON}[3]{RESET} Check all  {P_NEON}[4]{RESET} List  {P_DEEP}[0] Exit{RESET}")
         try:
-            choice = input(f"{P_NEON}MNgocMMO (1/2/3/4/5/0)>{RESET} ").strip()
+            choice = input(f"{P_NEON}MNgocMMO>{RESET} ").strip()
         except (EOFError, KeyboardInterrupt):
-            sand_dissolve_clear()
             break
-
-        erase_last_lines(2)
-
-        if choice == "0" or choice.lower() in ("exit", "quit"):
-            sand_dissolve_clear()
+        if choice == "0":
             break
-
         if choice == "1":
-            try:
-                raw = input(f"{P_LITE}Vui lòng thêm ID tài khoản Tik/FB (vd: @nguyen216 | ghi chú | 7d): {RESET}").strip()
-            except (EOFError, KeyboardInterrupt):
-                continue
-            erase_last_lines(1)
-
+            raw = input(f"{P_LITE}Nhập UID|note|dur: {RESET}").strip()
             parts = [p.strip() for p in raw.split("|")]
             plat, uid = detect_platform_and_uid(parts[0])
-            if not plat:
-                plat = "TIKTOK" if raw.lstrip().startswith("@") else "FACEBOOK"
-            if not re.fullmatch(r"[A-Za-z0-9._-]{2,64}", uid):
-                last_output = f"  {RED_FG}[Lỗi cú pháp]{RESET} ID/link không hợp lệ: {raw}"
-                continue
-
+            plat = plat or ("TIKTOK" if raw.startswith("@") else "FACEBOOK")
             note = parts[1] if len(parts) > 1 else ""
-            dur_raw = parts[2] if len(parts) > 2 and parts[2] else "vĩnh viễn"
-            if dur_raw.lower() not in DURATION_MAP:
-                last_output = f"  {RED_FG}[Lỗi cú pháp]{RESET} Thời gian: 1h, 12h, 24h, 3d, 7d, 15d, 30d, vĩnh viễn."
-                continue
-
+            dur = parts[2] if len(parts) > 2 and parts[2] else "vĩnh viễn"
             loop = asyncio.new_event_loop()
             info = loop.run_until_complete(check_target(plat, uid))
             loop.close()
-            row = db_add_watch(local_chat_id, plat, uid, note, dur_raw, info)
-            sand_dissolve_clear()
-            print_banner(f"ADDED #{row[0]} ({row[5]})")
+            is_new, row = db_add_watch_if_new(local_chat_id, plat, uid, note, dur, info)
             last_output = (
-                f"  ID: #{row[0]} | {plat} | {row[3]} | {row[5]}\n"
-                f"  Bio: {row[9] or '-'} | Cover: {row[8] or 'Không công khai'}"
+                f"  [!] UID đã tồn tại: #{row[0]} ({row[5]})"
+                if not is_new
+                else f"  [OK] Added #{row[0]} | {plat} | {row[3]} | {row[5]}"
             )
-
         elif choice == "2":
-            try:
-                target = input(f"{P_LITE}Nhập ID (#...) hoặc UID/username cần xoá: {RESET}").strip()
-            except (EOFError, KeyboardInterrupt):
-                continue
-            erase_last_lines(1)
-
-            if not target:
-                last_output = f"  {RED_FG}[Lỗi cú pháp]{RESET} Chưa nhập ID hoặc UID."
-                continue
+            target = input(f"{P_LITE}ID hoặc UID cần xoá: {RESET}").strip()
             n = db_delete_watch(local_chat_id, target)
-            sand_dissolve_clear()
-            print_banner("ĐÃ XOÁ" if n else "KHÔNG TÌM THẤY")
-            last_output = f"  Đã xoá {n} mục ({target})." if n else f"  Không tìm thấy {target} trong DB."
-
+            last_output = f"  Đã xoá {n} mục."
         elif choice == "3":
-            sand_dissolve_clear()
-            print_banner("CHECK TOÀN BỘ")
-            cmd_check_all_sync()
-            try:
-                input(f"\n{P_DEEP}Nhấn Enter để quay lại menu...{RESET}")
-            except (EOFError, KeyboardInterrupt):
-                break
-            last_output = ""
-
+            conn = sqlite3.connect(DB_PATH)
+            rows = conn.execute("SELECT * FROM watches ORDER BY id DESC").fetchall()
+            conn.close()
+            loop = asyncio.new_event_loop()
+            out = []
+            for row in rows:
+                wid, _, plat, uid, note, old_st, paused, old_av, old_cov, _, _, _, _, streak = row
+                if paused:
+                    out.append(f"  PAUSE #{wid} {uid}")
+                    continue
+                info = loop.run_until_complete(check_target(plat, uid))
+                st, sc = resolve_status_safe(old_st, streak, info["status"], False)
+                keep_av = old_av if st == "DIE" else (info["avatar"] or old_av)
+                conn = sqlite3.connect(DB_PATH)
+                conn.execute("UPDATE watches SET status=?, avatar_url=?, fail_streak=?, last_checked=? WHERE id=?", (st, keep_av, sc, now_str(), wid))
+                conn.commit()
+                conn.close()
+                out.append(f"  {st} #{wid} {plat} {uid}")
+            loop.close()
+            last_output = "\n".join(out) or "  Trống."
         elif choice == "4":
             conn = sqlite3.connect(DB_PATH)
-            rows = conn.execute("SELECT id, platform, uid, status, note FROM watches ORDER BY id DESC LIMIT 20").fetchall()
+            rows = conn.execute("SELECT id, platform, uid, status FROM watches ORDER BY id DESC LIMIT 20").fetchall()
             conn.close()
-            sand_dissolve_clear()
-            print_banner(f"DANH SÁCH ({len(rows)})")
-            last_output = "\n".join(f"  #{i} | {p} | {u} | {s} | {n or '-'}" for i, p, u, s, n in rows) or "  Trống."
+            last_output = "\n".join(f"  #{i} {p} {u} [{s}]" for i, p, u, s in rows) or "  Trống."
 
-        elif choice == "5":
-            conn = sqlite3.connect(DB_PATH)
-            total = conn.execute("SELECT COUNT(*) FROM watches").fetchone()[0]
-            live = conn.execute("SELECT COUNT(*) FROM watches WHERE status='LIVE'").fetchone()[0]
-            die = conn.execute("SELECT COUNT(*) FROM watches WHERE status='DIE'").fetchone()[0]
-            paused = conn.execute("SELECT COUNT(*) FROM watches WHERE paused=1").fetchone()[0]
-            conn.close()
-            sand_dissolve_clear()
-            print_banner("THỐNG KÊ")
-            last_output = f"  Tổng: {total} | LIVE: {live} | DIE: {die} | Tạm dừng: {paused}"
 
-        else:
-            last_output = f"  {RED_FG}[Lỗi cú pháp]{RESET} Chỉ chọn 1, 2, 3, 4, 5 hoặc 0."
+def print_banner(note: str):
+    sys.stdout.write("\033[2J\033[H")
+    for i, line in enumerate(BANNER_ART):
+        print(f"{P_NEON if i % 2 == 0 else P_LITE}{line}{RESET}")
+    print(f"{P_DEEP}{'━' * 84}{RESET}\n  {note}\n{P_DEEP}{'━' * 84}{RESET}")
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--mode", choices=["auto", "both", "cmd", "bot"], default="auto")
-    parser.add_argument("--web", action="store_true", help="Bật Flask health-check cho Render/UptimeRobot")
+    parser.add_argument("--web", action="store_true")
     parser.add_argument("--make-gif", action="store_true")
     args = parser.parse_args()
-
     if args.make_gif:
-        out = ensure_sand_gif()
-        print(f"Đã tạo: {out}")
+        ensure_sand_gif()
         return
-
     mode = args.mode
     if mode == "auto":
-        is_server = bool(os.environ.get("RENDER") or not sys.stdin.isatty())
-        mode = "bot" if is_server else "both"
-
+        mode = "bot" if (os.environ.get("RENDER") or not sys.stdin.isatty()) else "both"
     if mode == "bot":
-        run_bot_thread(with_web=True if (args.web or os.environ.get("RENDER")) else False)
+        run_bot_thread(with_web=bool(args.web or os.environ.get("RENDER")))
     elif mode == "cmd":
         if args.web:
             start_web_server()
@@ -1027,8 +888,7 @@ def main():
     else:
         if args.web:
             start_web_server()
-        t = threading.Thread(target=run_bot_thread, kwargs={"with_web": False}, daemon=True)
-        t.start()
+        threading.Thread(target=run_bot_thread, kwargs={"with_web": False}, daemon=True).start()
         run_cmd_loop()
 
 
