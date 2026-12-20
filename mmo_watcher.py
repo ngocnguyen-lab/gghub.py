@@ -741,10 +741,10 @@ def run_bot_thread(with_web: bool = False):
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
     init_db()
-async def _post_init(a: Application):
+    async def _post_init(a: Application):
         a.create_task(bg_worker(a))
 
-app = Application.builder().token(BOT_TOKEN).post_init(_post_init).build()
+    app = Application.builder().token(BOT_TOKEN).post_init(_post_init).build()
     app.add_handler(CommandHandler("start", bot_start))
     app.add_handler(CommandHandler("addtik", bot_addtik))
     app.add_handler(CommandHandler("addfb", bot_addfb))
