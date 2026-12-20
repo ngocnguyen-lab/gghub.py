@@ -521,11 +521,16 @@ async def tele_syntax_error_autodel(update: Update, context: ContextTypes.DEFAUL
 async def bot_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await tele_sand_dissolve_delete(update, context, delay=0.5)
     await update.effective_chat.send_message(
-        "🟣 *MNgocMMO WATCHER (VIP PRO • FREE 100%)*\n"
+        "🟣 *📌MNgoc Check UID📊🔍 *\n"
         "• `/addtik uid | ghi chú | 1h..30d|vĩnh viễn`\n"
         "• `/addfb uid | ghi chú | 1h..30d|vĩnh viễn`\n"
-        "• `/list` • `/stats` • `/checkall`\n"
-        "• `/pause <ID>` • `/resume <ID>` • `/del <ID>` • `/history <ID>`",
+        "• `/list`\n"
+        "• `/stats`\n"
+        "• `/checkall`\n"
+        "• `/pause <ID>`\n" 
+        "• `/resume <ID>`\n"
+        "• `/del <ID>`\n"
+        "• `/history <ID>`",
         parse_mode="Markdown",
         reply_markup=main_menu_kb(),
     )
