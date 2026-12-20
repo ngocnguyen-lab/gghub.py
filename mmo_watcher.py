@@ -39,7 +39,7 @@ from telegram.ext import (
 BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
 DB_PATH = os.environ.get("MMO_DB_PATH", os.path.join(_HERE, "mmo_watch.db"))
 SAND_GIF_PATH = os.path.join(_HERE, "sand_dissolve.gif")
-START_IMAGE_PATH = os.environ.get("START_IMAGE_PATH", os.path.join(_HERE, "start_banner.jpg"))
+START_IMAGE_PATH = os.environ.get("START_IMAGE_PATH", os.path.join(_HERE, "IMG_2290.jpeg"))
 RELAY_URL = os.environ.get("RELAY_URL", "").strip()
 TZ = ZoneInfo("Asia/Ho_Chi_Minh")
 CHECK_INTERVAL_SECONDS = int(os.environ.get("CHECK_INTERVAL_SECONDS", "300"))
