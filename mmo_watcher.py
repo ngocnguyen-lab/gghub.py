@@ -566,31 +566,60 @@ async def tele_syntax_error_autodel(update: Update, context: ContextTypes.DEFAUL
 
 
 async def bot_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await tele_sand_dissolve_delete(update, context, delay=0.5)
+    chat = update.effective_chat
+    msg = update.effective_message
+    if not chat:
+        return
+
     caption = (
-         "🟣 *🌸MNgoc Check UID🇻🇳* 🟢🔴\n"
-        "`📌ZALO📲👇:\n"
-        "•`0️⃣3️⃣4️⃣6️⃣9️⃣9️⃣1️⃣8️⃣6️⃣0️⃣`\n"
-        "• `/addtik uid \\| ghi chú \\| 1h\\.\\.30d\\|vĩnh viễn`\n"
-        "• `/addfb uid \\| ghi chú \\| 1h\\.\\.30d\\|vĩnh viễn`\n"
+        "🟣 *🌸MNgoc Check UID🇻🇳* 🟢🔴\n"
+        "`📌ZALO📲👇:`\n"
+        "• `0️⃣3️⃣4️⃣6️⃣9️⃣9️⃣1️⃣8️⃣6️⃣0️⃣`\n"
+        "• `/addtik uid | ghi chú | 1h\\.\\.30d|vĩnh viễn`\n"
+        "• `/addfb uid | ghi chú | 1h\\.\\.30d|vĩnh viễn`\n"
         "• `/list`\n"
         "• `/stats`\n"
         "• `/checkall`\n"
-        "• `/pause <ID>`\n" 
-        "• `/resume <ID>`\n" 
-        "• `/del <ID>`\n" 
+        "• `/pause <ID>`\n"
+        "• `/resume <ID>`\n"
+        "• `/del <ID>`\n"
         "• `/history <ID>`"
     )
+
+    sent = False
     if START_IMAGE_PATH and os.path.exists(START_IMAGE_PATH):
-        with open(START_IMAGE_PATH, "rb") as f:
-            await update.effective_chat.send_photo(
-                photo=f.read(),
-                caption=caption,
+        try:
+            with open(START_IMAGE_PATH, "rb") as f:
+                await chat.send_photo(
+                    photo=f.read(),
+                    caption=caption,
+                    parse_mode=ParseMode.MARKDOWN_V2,
+                    reply_markup=main_menu_kb(),
+                )
+            sent = True
+        except Exception as e:
+            print(f"[START PHOTO ERR] {e}")
+
+    if not sent:
+        try:
+            await chat.send_message(
+                text=caption,
                 parse_mode=ParseMode.MARKDOWN_V2,
                 reply_markup=main_menu_kb(),
             )
-        return
-    await send_avatar_safe(update.get_bot(), update.effective_chat.id, None, caption, spoiler=False, reply_markup=main_menu_kb())
+        except Exception:
+            plain = caption.replace("\\.", ".").replace("*", "").replace("`", "")
+            await chat.send_message(text=plain, reply_markup=main_menu_kb())
+
+    if msg and ENABLE_TELE_SAND_GIF:
+        async def _del_after_menu():
+            await asyncio.sleep(1.5)
+            try:
+                await msg.delete()
+            except Exception:
+                pass
+
+        asyncio.create_task(_del_after_menu())
 
 
 async def bot_add_common(update: Update, context: ContextTypes.DEFAULT_TYPE, platform: str):
